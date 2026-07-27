@@ -490,6 +490,88 @@
 		return $zone;
 	}
 
+	/**
+	 * Create one existing SLD without a sale or payment event.
+	 *
+	 * This is intentionally separate from registerSLD(): the source expiry is
+	 * authoritative, the authenticated TLD owner remains backend custodian, and
+	 * the migration must not create registry revenue or a synthetic purchase.
+	 */
+	function importLegacySLD($tldInfo, $domain, $user, $expiration, $registrar, $nameservers=[]) {
+		$parentID = $tldInfo["id"];
+
+		$create = api([
+			"action" => "createZone",
+			"domain" => $domain
+		]);
+		$zoneData = @sql("SELECT * FROM `".$GLOBALS["sqlDatabaseDNS"]."`.`domains` WHERE `name` = ?", [$domain])[0];
+		if (!$zoneData || !@$zoneData["uuid"]) {
+			return [
+				"success" => false,
+				"error" => "legacy_zone_creation_failed",
+				"backend_response" => $create
+			];
+		}
+
+		$zone = $zoneData["uuid"];
+		if (is_array($nameservers) && count($nameservers)) {
+			/*
+			 * The parent is deliberately live=0 during this migration, so the
+			 * ordinary updateNS() helper (which selects only live TLDs) cannot
+			 * be used. Install the same parent delegation explicitly.
+			 */
+			sql(
+				"DELETE FROM `".$GLOBALS["sqlDatabaseDNS"]."`.`records` WHERE (`domain_id` = ? OR `domain_id` = ?) AND `name` = ? AND (`type` = 'NS' OR `type` = 'SOA' OR `type` = 'DS') AND `system` = 1",
+				[$parentID, $zoneData["id"], $domain]
+			);
+			foreach (array_values($nameservers) as $nameserver) {
+				sql(
+					"INSERT INTO `".$GLOBALS["sqlDatabaseDNS"]."`.`records` (domain_id, name, type, content, ttl, prio, uuid, system) VALUES (?,?,?,?,?,?,?,?)",
+					[$parentID, $domain, "NS", $nameserver, 20, 0, uuid(), 1]
+				);
+			}
+		}
+
+		/*
+		 * updateNS() installs the source NS delegation in the parent and removes
+		 * any generated DS.  That is the correct representation for these
+		 * legacy names: preserve their authoritative nameservers instead of
+		 * silently replacing them with a new SkyInclude DNSSEC delegation.
+		 */
+		$parentNS = sql(
+			"SELECT `content` FROM `".$GLOBALS["sqlDatabaseDNS"]."`.`records` WHERE `domain_id` = ? AND `name` = ? AND `type` = 'NS' AND `system` = 1",
+			[$parentID, $domain]
+		);
+		$observedNS = [];
+		foreach ((array)$parentNS as $record) {
+			$observedNS[] = strtolower(rtrim(trim((String)@$record["content"]), "."));
+		}
+		$observedNS = array_values(array_unique($observedNS));
+		sort($observedNS, SORT_STRING);
+		$expectedNS = array_values($nameservers);
+		sort($expectedNS, SORT_STRING);
+		if ($observedNS !== $expectedNS) {
+			return [
+				"success" => false,
+				"error" => "legacy_nameserver_verification_failed",
+				"zone" => $zone
+			];
+		}
+
+		sql(
+			"UPDATE `".$GLOBALS["sqlDatabaseDNS"]."`.`domains` SET `account` = ?, `expiration` = ?, `renew` = 0, `registrar` = ? WHERE `name` = ?",
+			[$user, $expiration, $registrar, $domain]
+		);
+		logAction("legacyDomainImported", $registrar, $domain);
+
+		return [
+			"success" => true,
+			"zone" => $zone,
+			"expiration" => (Int)$expiration,
+			"nameservers" => array_values($nameservers)
+		];
+	}
+
 	function renewSLD($sldInfo, $domain, $user, $sld, $tld, $type, $expiration, $price, $total, $fee, $registrar) {
 		sql("UPDATE `".$GLOBALS["sqlDatabaseDNS"]."`.`domains` SET `expiration` = ? WHERE `uuid` = ?", [$expiration, $sldInfo["uuid"]]);
 		sql("INSERT INTO `sales` (user, name, tld, type, price, total, fee, time, registrar) VALUES (?,?,?,?,?,?,?,?,?)", [$user, $sld, $tld, $type, $price, $total, $fee, time(), $sldInfo["registrar"]]);

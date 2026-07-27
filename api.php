@@ -125,6 +125,9 @@
 			/** {"description":"Deletes a reserved domain from a TLD.","request":"{\"action\":\"deleteReserved\",\"zone\":\"5f15a2dbb3c4445081d080d769a384df\"}","response":"{\"success\":true}"} */
 			case "deleteReserved":
 
+			/** {"description":"Plans or applies an owner-authorized, payment-free legacy SLD import while the TLD is not live. Apply requires the exact plan hash and confirmation returned by a dry-run.","request":"{\"action\":\"importLegacySLDs\",\"zone\":\"4826bd33beda481194ab89d2b5cea7f0\",\"snapshot_sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"entries\":[{\"domain\":\"legacy.xp\",\"expiration\":1798761600,\"external_id\":\"legacy-1\",\"nameservers\":[\"ns1.example\",\"ns2.example\"]}],\"apply\":false}","response":"{\"success\":true,\"data\":{\"can_apply\":true,\"plan_sha256\":\"...\",\"apply_confirmation\":\"import-legacy-xp-...\",\"entries\":[{\"domain\":\"legacy.xp\",\"state\":\"create\"}]}}"} */
+			case "importLegacySLDs":
+
 			/** {"description":"Transfer a domain to another user.","request":"{\"action\":\"transferDomain\",\"zone\":\"9c28e717d25d4ec4a4a6580ec5df72f8\",\"recipient\":\"user@example.com\"}","response":"{\"success\":true}"} */
 			case "transferDomain":
 
@@ -191,6 +194,7 @@
 		case "getReserved":
 		case "addReserved":
 		case "deleteReserved":
+		case "importLegacySLDs":
 		case "transferDomain":
 		case "generate2fa":
 		case "setup2fa":
@@ -1699,6 +1703,217 @@
 				"invalid" => $invalid,
 				"unavailable" => $unavailable
 			];
+			break;
+
+		case "importLegacySLDs":
+			$schema = "skyinclude-protected-legacy-sld-import/v1";
+			$staked = getStakedTLDByID(@$data["zone"]);
+			$snapshotSHA = strtolower(@$data["snapshot_sha256"]);
+			$entries = @$data["entries"];
+			$apply = filter_var(@$data["apply"], FILTER_VALIDATE_BOOLEAN);
+			$errors = [];
+			$normalized = [];
+			$states = [];
+
+			if (!$staked) {
+				$errors[] = "staked_tld_not_found";
+			}
+			elseif ((Int)$user !== (Int)$staked["owner"]) {
+				$errors[] = "staked_tld_owner_required";
+			}
+			elseif ((Int)$staked["live"] !== 0) {
+				$errors[] = "staked_tld_must_remain_private";
+			}
+			if (!preg_match("/^[a-f0-9]{64}$/", $snapshotSHA)) {
+				$errors[] = "invalid_snapshot_sha256";
+			}
+			if (!is_array($entries) || !count($entries)) {
+				$errors[] = "legacy_entries_required";
+			}
+			elseif (count($entries) > 100) {
+				$errors[] = "legacy_entry_limit_exceeded";
+			}
+
+			$tld = @$staked["tld"];
+			$seen = [];
+			if (!count($errors)) {
+				foreach ($entries as $key => $entry) {
+					$domain = strtolower(trim(@$entry["domain"], ". ".chr(194).chr(160).PHP_EOL));
+					$sld = sldForDomain($domain);
+					$entryTLD = tldForDomain($domain);
+					$expiration = (Int)@$entry["expiration"];
+					$externalID = trim((String)@$entry["external_id"]);
+					$nameservers = @$entry["nameservers"];
+					$normalizedNS = [];
+
+					if (!$domain || $entryTLD !== $tld || nameIsInvalid($sld)) {
+						$errors[] = "entry_".($key + 1)."_invalid_domain";
+					}
+					if (@$seen[$domain]) {
+						$errors[] = "entry_".($key + 1)."_duplicate_domain";
+					}
+					$seen[$domain] = true;
+					if ($expiration <= time()) {
+						$errors[] = "entry_".($key + 1)."_expiration_not_future";
+					}
+					if (!$externalID || strlen($externalID) > 255) {
+						$errors[] = "entry_".($key + 1)."_external_id_invalid";
+					}
+					if (!is_array($nameservers) || count($nameservers) < 2 || count($nameservers) > 13) {
+						$errors[] = "entry_".($key + 1)."_nameservers_invalid";
+					}
+					else {
+						foreach ($nameservers as $nameserver) {
+							$nameserver = strtolower(rtrim(trim((String)$nameserver), "."));
+							if (
+								strlen($nameserver) > 253
+								|| !preg_match("/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/", $nameserver)
+							) {
+								$errors[] = "entry_".($key + 1)."_nameserver_invalid";
+								continue;
+							}
+							$normalizedNS[] = $nameserver;
+						}
+						$normalizedNS = array_values(array_unique($normalizedNS));
+						sort($normalizedNS, SORT_STRING);
+						if (count($normalizedNS) < 2) {
+							$errors[] = "entry_".($key + 1)."_nameservers_not_unique";
+						}
+					}
+
+					$normalized[] = [
+						"domain" => $domain,
+						"expiration" => $expiration,
+						"external_id" => $externalID,
+						"nameservers" => $normalizedNS
+					];
+				}
+			}
+
+			usort($normalized, function($left, $right) {
+				return strcmp($left["domain"], $right["domain"]);
+			});
+			$registrar = substr("hdlg-".$snapshotSHA, 0, 15);
+
+			if (!count($errors)) {
+				foreach ($normalized as $entry) {
+					$existing = @sql(
+						"SELECT * FROM `".$GLOBALS["sqlDatabaseDNS"]."`.`domains` WHERE `name` = ?",
+						[$entry["domain"]]
+					)[0];
+					if (!$existing) {
+						$states[] = [
+							"domain" => $entry["domain"],
+							"state" => "create",
+							"zone" => null
+						];
+						continue;
+					}
+
+					$existingNS = [];
+					foreach ((array)nsForDomain($entry["domain"]) as $nameserver) {
+						$existingNS[] = strtolower(rtrim(trim((String)$nameserver), "."));
+					}
+					$existingNS = array_values(array_unique($existingNS));
+					sort($existingNS, SORT_STRING);
+					$idempotent = (
+						(String)@$existing["registrar"] === $registrar
+						&& (Int)@$existing["account"] === (Int)$user
+						&& (Int)@$existing["expiration"] === (Int)$entry["expiration"]
+						&& $existingNS === $entry["nameservers"]
+					);
+					$states[] = [
+						"domain" => $entry["domain"],
+						"state" => $idempotent ? "existing" : "conflict",
+						"zone" => $idempotent ? $existing["uuid"] : null
+					];
+					if (!$idempotent) {
+						$errors[] = "existing_domain_conflict";
+					}
+				}
+			}
+
+			$planMaterial = [
+				"schema" => $schema,
+				"zone" => @$data["zone"],
+				"tld" => $tld,
+				"owner" => (Int)$user,
+				"snapshot_sha256" => $snapshotSHA,
+				"registrar" => $registrar,
+				"entries" => $normalized,
+				"states" => $states,
+				"target_live" => 0
+			];
+			$planSHA = hash("sha256", json_encode($planMaterial, JSON_UNESCAPED_SLASHES));
+			$confirmation = "import-legacy-".$tld."-".substr($planSHA, 0, 16);
+			$canApply = !count($errors);
+
+			if ($apply) {
+				if (@$data["plan_sha256"] !== $planSHA) {
+					$errors[] = "stale_or_mismatched_legacy_import_plan";
+				}
+				if (@$data["confirm"] !== $confirmation) {
+					$errors[] = "legacy_import_confirmation_required";
+				}
+				if (!$canApply || count($errors)) {
+					$output["message"] = "Protected legacy import is blocked.";
+					$output["success"] = false;
+				}
+				else {
+					$applied = [];
+					foreach ($normalized as $key => $entry) {
+						$state = $states[$key];
+						if ($state["state"] === "existing") {
+							$applied[] = $state;
+							continue;
+						}
+						$result = importLegacySLD(
+							$staked,
+							$entry["domain"],
+							$user,
+							$entry["expiration"],
+							$registrar,
+							$entry["nameservers"]
+						);
+						$applied[] = [
+							"domain" => $entry["domain"],
+							"state" => @$result["success"] ? "created" : "failed",
+							"zone" => @$result["zone"],
+							"error" => @$result["error"]
+						];
+						if (!@$result["success"]) {
+							$output["message"] = "One or more protected legacy zones failed to import.";
+							$output["success"] = false;
+							break;
+						}
+					}
+					$output["data"]["results"] = $applied;
+					$output["data"]["applied_count"] = count(array_filter($applied, function($entry) {
+						return in_array($entry["state"], ["created", "existing"]);
+					}));
+				}
+			}
+
+			$canApply = !count($errors);
+			$output["data"] = array_merge((array)@$output["data"], [
+				"schema" => $schema,
+				"tld" => $tld,
+				"snapshot_sha256" => $snapshotSHA,
+				"registrar" => $registrar,
+				"entry_count" => count($normalized),
+				"entries" => $states,
+				"errors" => array_values(array_unique($errors)),
+				"can_apply" => $canApply,
+				"plan_sha256" => $planSHA,
+				"apply_confirmation" => $confirmation,
+				"applied" => $apply && @$output["success"] && $canApply,
+				"payment_created" => false,
+				"sale_created" => false,
+				"tld_live" => (Int)@$staked["live"] === 1
+			]);
+			if (count($errors)) {
+				$output["success"] = false;
+			}
 			break;
 
 		case "deleteReserved":

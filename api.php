@@ -822,7 +822,10 @@
 			$recordData = dataForRecord($data["record"]);
 			$recordType = $recordData["type"];
 
-			if (!$data["value"]) {
+			// Only MX priority may bypass the existing falsey-value check.
+			$zeroMxPriority = $recordType === "MX" && $data["column"] === "prio"
+				&& isset($data["value"]) && ($data["value"] === 0 || $data["value"] === "0");
+			if (empty($data["value"]) && !$zeroMxPriority) {
 				$output["fields"][] = $data["column"];
 			}
 
@@ -1826,8 +1829,18 @@
 	if ($queryMutual) {
 		$data["user"] = $user;
 		$response = api($data);
-		if ($response) {
-
+		if ($data["action"] === "getRecords") {
+			// Preserve a confirmed empty list, but never turn an upstream
+			// failure or malformed response into a successful empty zone.
+			if (is_array($response) && array_values($response) === $response) {
+				$output["data"] = $response;
+			}
+			else {
+				$output["success"] = false;
+				$output["error"] = "backend_dns_read_failed";
+			}
+		}
+		else if ($response) {
 			$output["data"] = $response;
 		}
 	}

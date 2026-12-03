@@ -1,0 +1,18 @@
+name: DNS API contract
+on:
+  pull_request:
+    paths: ['api.php', 'tests/test_dns_api_contract.py', '.github/workflows/dns-api-contract.yml']
+  push:
+    branches: [main]
+    paths: ['api.php', 'tests/test_dns_api_contract.py', '.github/workflows/dns-api-contract.yml']
+permissions:
+  contents: read
+jobs:
+  dns-api:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check PHP and syntax
+        run: php -v && php -l api.php
+      - name: Exercise actual API with isolated fixtures
+        run: python3 tests/test_dns_api_contract.py

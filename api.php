@@ -822,8 +822,10 @@
 			$recordData = dataForRecord($data["record"]);
 			$recordType = $recordData["type"];
 
-			// Zero is a valid MX priority; it is not a missing value.
-			if (!isset($data["value"]) || $data["value"] === "") {
+			// Only MX priority may bypass the existing falsey-value check.
+			$zeroMxPriority = $recordType === "MX" && $data["column"] === "prio"
+				&& isset($data["value"]) && ($data["value"] === 0 || $data["value"] === "0");
+			if (empty($data["value"]) && !$zeroMxPriority) {
 				$output["fields"][] = $data["column"];
 			}
 

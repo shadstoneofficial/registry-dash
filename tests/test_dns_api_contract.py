@@ -73,6 +73,15 @@ class DnsApiContract(unittest.TestCase):
                 self.assertTrue(output['success'])
                 self.assertEqual(call['value'], str(value))
 
+    def test_zero_ttl_is_still_rejected(self):
+        for value in (0, "0"):
+            with self.subTest(ttl=value):
+                output, call = self.call({"action": "updateRecord", "zone": "synthetic",
+                                          "record": "mx", "column": "ttl", "value": value},
+                                         {"value": value})
+                self.assertFalse(output["success"])
+                self.assertIsNone(call)
+
     def test_missing_or_invalid_priority_never_calls_provider(self):
         for value in ('', None, 'not-a-priority'):
             with self.subTest(priority=value):

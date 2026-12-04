@@ -44,13 +44,18 @@ class DnsApiContract(unittest.TestCase):
         self.assertEqual(output, {'success': True, 'data': []})
         self.assertEqual(call['action'], 'getRecords')
 
+    def test_mutual_false_is_empty_zone(self):
+        # Mutual's sql() returns false when the records query has no rows.
+        output, _ = self.call({'action': 'getRecords', 'zone': 'synthetic'}, False)
+        self.assertEqual(output, {'success': True, 'data': []})
+
     def test_records_are_preserved(self):
         records = [{'type': 'MX', 'name': '@', 'content': 'mail.example.invalid', 'prio': 0}]
         output, _ = self.call({'action': 'getRecords', 'zone': 'synthetic'}, records)
         self.assertEqual(output, {'success': True, 'data': records})
 
     def test_upstream_failures_are_not_empty_success(self):
-        for value in (False, None, 'invalid', {'success': False}, {'error': 'failed'}):
+        for value in (None, 'invalid', 0, True, {'success': False}, {'error': 'failed'}):
             with self.subTest(provider=value):
                 output, _ = self.call({'action': 'getRecords', 'zone': 'synthetic'}, value)
                 self.assertFalse(output['success'])

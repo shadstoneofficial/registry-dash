@@ -1830,9 +1830,13 @@
 		$data["user"] = $user;
 		$response = api($data);
 		if ($data["action"] === "getRecords") {
-			// Preserve a confirmed empty list, but never turn an upstream
-			// failure or malformed response into a successful empty zone.
-			if (is_array($response) && array_values($response) === $response) {
+			// Mutual's sql() helper returns false for zero rows, so a JSON
+			// false is an empty zone. A database error prints text before
+			// the JSON, which decodes to null and must stay a failure.
+			if ($response === false) {
+				$output["data"] = [];
+			}
+			else if (is_array($response) && array_values($response) === $response) {
 				$output["data"] = $response;
 			}
 			else {
